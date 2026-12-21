@@ -242,7 +242,7 @@ func (cs *complexShaperArabic) collectFeatures(plan *otShapePlanner) {
 	* Note that IranNastaliq uses this feature extensively
 	* to fixup broken glyph sequences.  Oh well...
 	* Test case: U+0643,U+0640,U+0631. */
-	// map_.enable_feature (newTag('c','s','w','h'));
+	//map_.enable_feature (newTag('c','s','w','h'));
 	map_.enableFeatureExt(ot.NewTag('m', 's', 'e', 't'), ffManualZWJ, 1)
 }
 
@@ -368,7 +368,7 @@ func (cs *complexShaperArabic) setupMasks(plan *otShapePlan, buffer *Buffer, _ *
 }
 
 func arabicFallbackShape(plan *otShapePlan, font *Font, buffer *Buffer) bool {
-	arabicPlan := plan.shaper.(*complexShaperArabic).plan
+	arabicPlan := &plan.shaper.(*complexShaperArabic).plan
 
 	if !arabicPlan.doFallback {
 		return false
@@ -378,6 +378,7 @@ func arabicFallbackShape(plan *otShapePlan, font *Font, buffer *Buffer) bool {
 	if fallbackPlan == nil {
 		// this sucks. We need a font to build the fallback plan...
 		fallbackPlan = newArabicFallbackPlan(plan, font)
+		arabicPlan.fallbackPlan = fallbackPlan
 	}
 
 	fallbackPlan.shape(font, buffer)
@@ -520,6 +521,16 @@ func (cs *complexShaperArabic) postprocessGlyphs(plan *otShapePlan, buffer *Buff
 					wRemaining = 0
 				}
 			}
+
+			const stchMaxGlyphs = 256
+			maxCopies := 0
+			if nRepeating > 0 {
+				baseGlyphs := nFixed + nRepeating
+				if baseGlyphs < stchMaxGlyphs {
+					maxCopies = (stchMaxGlyphs - baseGlyphs) / nRepeating
+				}
+			}
+			nCopies = min(nCopies, maxCopies)
 
 			if step == MEASURE {
 				extraGlyphsNeeded += nCopies * nRepeating
@@ -668,7 +679,7 @@ func (cs *complexShaperArabic) reorderMarks(_ *otShapePlan, buffer *Buffer, star
 		newStart := start + j - i
 		newCc := mcc26
 		if cc == 220 {
-			newCc = mcc26
+			newCc = mcc22
 		}
 		for start < newStart {
 			info[start].setModifiedCombiningClass(newCc)

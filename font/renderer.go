@@ -3,11 +3,8 @@
 package font
 
 import (
-	"bytes"
-	"compress/gzip"
 	"errors"
 	"fmt"
-	"io"
 
 	ot "github.com/unidoc/typesetting/font/opentype"
 	"github.com/unidoc/typesetting/font/opentype/tables"
@@ -62,8 +59,16 @@ type GlyphSVG struct {
 	// The SVG image content, decompressed if needed.
 	// The actual glyph description is an SVG element
 	// with id="glyph<GID>" (as in id="glyph12"),
-	// and several glyphs may share the same Source
+	// and several glyphs may share the same Source.
+	// Source is read-only; copy it before modifying it.
 	Source []byte
+
+	// ViewBox is the initial viewport of the SVG document:
+	// the rectangle in SVG user space mapped to the em square
+	// when rendering.
+	// It is resolved from the root <svg> element attributes,
+	// defaulting to (0, 0, upem, upem) as required by the specification.
+	ViewBox SVGViewBox
 
 	// According to the specification, a fallback outline
 	// should be specified for each SVG glyphs
@@ -179,21 +184,16 @@ func (bt bitmap) glyphData(gid gID, xPpem, yPpem uint16) (GlyphBitmap, error) {
 	return out, nil
 }
 
-func (s svg) glyphData(gid gID) (GlyphSVG, bool) {
-	data, ok := s.rawGlyphData(gid)
+func (s svg) glyphData(gid gID, upem uint16) (GlyphSVG, bool) {
+	doc, ok := s.rawGlyphData(gid)
 	if !ok {
 		return GlyphSVG{}, false
 	}
-
-	// un-compress if needed
-	if r, err := gzip.NewReader(bytes.NewReader(data)); err == nil {
-		var buf bytes.Buffer
-		if _, err := io.Copy(&buf, r); err == nil {
-			data = buf.Bytes()
-		}
+	data, viewBox, ok := doc.resolve(upem)
+	if !ok {
+		return GlyphSVG{}, false
 	}
-
-	return GlyphSVG{Source: data}, true
+	return GlyphSVG{Source: data, ViewBox: viewBox}, true
 }
 
 // this file converts from font format for glyph outlines to
@@ -332,7 +332,7 @@ func (e errGlyphOutOfRange) Error() string {
 
 // apply variation when needed
 func (f *Face) glyphDataFromGlyf(glyph gID) (GlyphOutline, error) {
-	if int(glyph) >= len(f.glyf) {
+	if int(glyph) >= f.glyf.len() {
 		return GlyphOutline{}, errGlyphOutOfRange(glyph)
 	}
 	points := f.getPointsForGlyph(glyph)
@@ -399,24 +399,22 @@ func (font *Font) BitmapSizes() []BitmapSize {
 // See also the various GlyphDataXXX methods, for more control
 // on the types of glyphs loaded.
 func (f *Face) GlyphData(gid GID) GlyphData {
-	g := gID(gid)
-
 	// since outline may be specified for SVG and bitmaps, check it at the end
 	// check color first over SVG, since it is more optimized format
 
-	if out, ok := f.GlyphDataColor(g); ok {
+	if out, ok := f.GlyphDataColor(gid); ok {
 		return out
 	}
 
-	if out, ok := f.GlyphDataBitmap(g); ok {
+	if out, ok := f.GlyphDataBitmap(gid); ok {
 		return out
 	}
 
-	if out, ok := f.GlyphDataSVG(g); ok {
+	if out, ok := f.GlyphDataSVG(gid); ok {
 		return out
 	}
 
-	if out, ok := f.GlyphDataOutline(g); ok {
+	if out, ok := f.GlyphDataOutline(gid); ok {
 		return out
 	}
 
@@ -427,18 +425,19 @@ func (f *Face) GlyphData(gid GID) GlyphData {
 //
 // It is a bit faster than calling [Face.GlyphData] and may be used for instance
 // when rendering colored glyphs (from the 'COLR' table).
-func (f *Face) GlyphDataOutline(gid gID) (GlyphOutline, bool) {
-	out, err := f.glyphDataFromCFF1(gid)
+func (f *Face) GlyphDataOutline(gid GID) (GlyphOutline, bool) {
+	g := gID(gid)
+	out, err := f.glyphDataFromCFF1(g)
 	if err == nil {
 		return out, true
 	}
 
-	out, err = f.glyphDataFromCFF2(gid)
+	out, err = f.glyphDataFromCFF2(g)
 	if err == nil {
 		return out, true
 	}
 
-	out, err = f.glyphDataFromGlyf(gid)
+	out, err = f.glyphDataFromGlyf(g)
 	if err == nil {
 		return out, true
 	}
@@ -447,8 +446,8 @@ func (f *Face) GlyphDataOutline(gid gID) (GlyphOutline, bool) {
 }
 
 // GlyphDataSVG looks for glyph data in the 'SVG ' table.
-func (f *Face) GlyphDataSVG(gid gID) (GlyphSVG, bool) {
-	outS, ok := f.svg.glyphData(gid)
+func (f *Face) GlyphDataSVG(gid GID) (GlyphSVG, bool) {
+	outS, ok := f.svg.glyphData(gID(gid), f.upem)
 	if !ok {
 		return GlyphSVG{}, false
 	}
@@ -460,14 +459,15 @@ func (f *Face) GlyphDataSVG(gid gID) (GlyphSVG, bool) {
 }
 
 // GlyphDataColor looks for glyph data in the 'COLR' table.
-func (f *Face) GlyphDataColor(gid gID) (GlyphColor, bool) {
-	v, ok := f.COLR.Search(gid)
+func (f *Face) GlyphDataColor(gid GID) (GlyphColor, bool) {
+	v, ok := f.COLR.Search(gID(gid))
 	return GlyphColor{v}, ok
 }
 
 // GlyphDataBitmap looks for glyph data in the 'sbix', 'CBDT', 'EBDT' and 'BDAT' tables.
-func (f *Face) GlyphDataBitmap(gid gID) (GlyphBitmap, bool) {
-	outB, err := f.sbix.glyphData(gid, f.xPpem, f.yPpem)
+func (f *Face) GlyphDataBitmap(gid GID) (GlyphBitmap, bool) {
+	g := gID(gid)
+	outB, err := f.sbix.glyphData(g, f.xPpem, f.yPpem)
 	if err == nil {
 		outline, ok := f.GlyphDataOutline(gid)
 		if ok {
@@ -476,7 +476,7 @@ func (f *Face) GlyphDataBitmap(gid gID) (GlyphBitmap, bool) {
 		return outB, true
 	}
 
-	outB, err = f.bitmap.glyphData(gid, f.xPpem, f.yPpem)
+	outB, err = f.bitmap.glyphData(g, f.xPpem, f.yPpem)
 	if err == nil {
 		outline, ok := f.GlyphDataOutline(gid)
 		if ok {

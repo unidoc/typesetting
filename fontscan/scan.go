@@ -179,6 +179,21 @@ func (sfi systemFontsIndex) flatten() fontSet {
 	return out
 }
 
+// sameFiles returns true if both indexes list the same files, in the same
+// order and with the same modification times, so that they have the same
+// footprints.
+func (sfi systemFontsIndex) sameFiles(other systemFontsIndex) bool {
+	if len(sfi) != len(other) {
+		return false
+	}
+	for i, file := range sfi {
+		if file.path != other[i].path || file.modTime != other[i].modTime {
+			return false
+		}
+	}
+	return true
+}
+
 // assertValid makes sur at least one face is valid
 func (sfi systemFontsIndex) assertValid() error {
 	for _, file := range sfi {
@@ -287,8 +302,8 @@ func (fa *footprintScanner) consume(path string, info os.FileInfo) error {
 // already present in `currentIndex` and up to date, and directly duplicating
 // the footprint in `currentIndex`
 func scanFontFootprints(logger Logger, currentIndex systemFontsIndex, dirs ...string) (systemFontsIndex, error) {
-	// keep track of visited dirs to avoid double inclusions,
-	// for instance with symbolic links
+	// visited records file paths already scanned, so overlapping directories
+	// do not add a file twice. The walk does not resolve symlinks.
 	visited := make(map[string]bool)
 
 	accu := newFootprintAccumulator(currentIndex)

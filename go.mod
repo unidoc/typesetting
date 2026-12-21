@@ -1,9 +1,8 @@
 module github.com/unidoc/typesetting
 
-go 1.19
+go 1.22
 
 require (
-	github.com/go-text/typesetting-utils v0.0.0-20260327125527-fbf04b32d9ad
+	github.com/go-text/typesetting-utils v0.0.0-20261009215314-bb530f4842f3
 	golang.org/x/image v0.23.0
-	golang.org/x/text v0.21.0
 )

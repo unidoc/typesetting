@@ -218,6 +218,13 @@ func computeBreakAttributes(text []rune, attributes []breakAttr) {
 //	for iter.Next() {
 //	  ... // do something with iter.Line()
 //	}
+//
+// The break attributes are computed once, by [Segmenter.Init] (or
+// [Segmenter.InitWithString] and [Segmenter.InitWithBytes]). Iterators only read
+// them and never modify the Segmenter, so any number of iterators may be created
+// from one initialized Segmenter, one after another or at the same time. An
+// iterator and the text slices it returns are valid until the Segmenter is
+// initialized again.
 type Segmenter struct {
 	text []rune
 	// with length len(text) + 1 :
@@ -298,6 +305,14 @@ func (seg *Segmenter) InitWithBytes(paragraph []byte) (err error) {
 	seg.initAttributes()
 	return nil
 }
+
+// Len returns the number of runes of the paragraph
+// the segmenter was last initialized with.
+func (seg *Segmenter) Len() int { return len(seg.text) }
+
+// Text returns the paragraph the segmenter was last initialized with.
+// It is valid until the segmenter is initialized again, and must not be modified.
+func (seg *Segmenter) Text() []rune { return seg.text }
 
 func (seg *Segmenter) initAttributes() {
 	seg.attributes = append(seg.attributes[:0], make([]breakAttr, len(seg.text)+1)...)
@@ -454,22 +469,19 @@ type WordIterator struct {
 // Next returns true if there is still a word to process,
 // and advances the iterator; or return false.
 func (gr *WordIterator) Next() bool {
-	hasBoundary := gr.next()
-	if !hasBoundary {
-		return false
-	}
+	for gr.next() {
+		if gr.inWord { // we have reached the end of a word
+			gr.inWord = false
+			return true
+		}
 
-	if gr.inWord { // we are have reached the END of a word
-		gr.inWord = false
-		return true
+		// do we start a word ? if so, mark it
+		if gr.pos < len(gr.src.text) {
+			gr.inWord = ucd.IsWord(gr.src.text[gr.pos])
+		}
+		// in any case, advance again
 	}
-
-	// do we start a word ? if so, mark it
-	if gr.pos < len(gr.src.text) {
-		gr.inWord = ucd.IsWord(gr.src.text[gr.pos])
-	}
-	// in any case, advance again
-	return gr.Next()
+	return false
 }
 
 // Word returns the current `Word`

@@ -178,6 +178,17 @@ func (f *Face) LineMetric(metric LineMetric) float32 {
 			return f.runeHeight('x')
 		}
 		return float32(f.os2.sxHeigh) + f.mvar.getVar(tagXHeight, f.coords)
+	case HorizontalTypographicCenter:
+		if f.os2.sTypoAscender > f.os2.sTypoDescender {
+			ascent := f.os2.sTypoAscender + f.mvar.getVar(metricsTagHorizontalAscender, f.coords)
+			descent := f.os2.sTypoDescender + f.mvar.getVar(metricsTagHorizontalDescender, f.coords)
+			return (ascent + descent) / 2
+		}
+		if extents, ok := f.FontHExtents(); ok {
+			return (extents.Ascender + extents.Descender) / 2
+		}
+		// As in HarfBuzz, use an 80% ascent and a 20% descent in the absence of metrics.
+		return 0.3 * float32(f.Upem())
 	default:
 		return 0
 	}
@@ -204,15 +215,15 @@ func (f *Font) VariationGlyph(ch, varSelector rune) (GID, bool) {
 }
 
 // do not take into account variations
-func (f *Font) getBaseAdvance(gid gID, table tables.Hmtx, isVertical bool) int16 {
+func (f *Font) getBaseAdvance(gid gID, table tables.Hmtx, isVertical bool) uint16 {
 	/* If `table` is empty, it means we don't have the metrics table
 	 * for this direction: return default advance.  Otherwise, it means that the
 	 * glyph index is out of bound: return zero. */
 	if table.IsEmpty() {
 		if isVertical {
-			return int16(f.upem)
+			return f.upem
 		}
-		return int16(f.upem / 2)
+		return f.upem / 2
 	}
 
 	return table.Advance(gid)
@@ -226,11 +237,25 @@ func clamp(v float32) float32 {
 }
 
 func (f *Face) getGlyphAdvanceVar(gid gID, isVertical bool) float32 {
-	_, phantoms := f.getGlyfPoints(gid, false)
+	cache := &f.hAdvanceCache
 	if isVertical {
-		return clamp(phantoms[phantomTop].Y - phantoms[phantomBottom].Y)
+		cache = &f.vAdvanceCache
 	}
-	return clamp(phantoms[phantomRight].X - phantoms[phantomLeft].X)
+	if *cache == nil {
+		*cache = newAdvanceCache(f.nGlyphs)
+	}
+	if adv, ok := cache.get(gid); ok {
+		return adv
+	}
+	_, phantoms := f.getGlyfPoints(gid, false)
+	var adv float32
+	if isVertical {
+		adv = clamp(phantoms[phantomTop].Y - phantoms[phantomBottom].Y)
+	} else {
+		adv = clamp(phantoms[phantomRight].X - phantoms[phantomLeft].X)
+	}
+	cache.set(gid, adv)
+	return adv
 }
 
 func (f *Face) HorizontalAdvance(gid GID) float32 {
@@ -286,7 +311,7 @@ func (f *Face) GlyphVOrigin(glyph GID) (x, y float32) {
 
 	// If and only if `vmtx` is present and it's a `glyf` font,
 	// we use the top phantom point, deduced from vmtx,glyf[,gvar].
-	if !f.vmtx.IsEmpty() && f.glyf != nil {
+	if !f.vmtx.IsEmpty() && f.glyf.len() != 0 {
 		y = f.getVOriginWithVar(gID(glyph))
 		return x, y
 	}
@@ -307,22 +332,19 @@ func (f *Face) GlyphVOrigin(glyph GID) (x, y float32) {
 }
 
 func (f *Face) getVOriginWithVar(gid gID) float32 {
-	if int(gid) >= f.nGlyphs {
-		return 0
-	}
 	_, phantoms := f.getGlyfPoints(gid, false)
 	return phantoms[phantomTop].Y
 }
 
 func (f *Face) getExtentsFromGlyf(glyph gID) (GlyphExtents, bool) {
-	if int(glyph) >= len(f.glyf) {
+	if int(glyph) >= f.glyf.len() {
 		return GlyphExtents{}, false
 	}
 	if f.isVar() { // we have to compute the outline points and apply variations
 		extents, _ := f.getGlyfPoints(glyph, true)
 		return extents, true
 	}
-	return getGlyphExtents(f.glyf[glyph], f.hmtx, glyph), true
+	return getGlyphExtents(f.glyf.glyph(glyph), f.hmtx, glyph), true
 }
 
 func (f *Font) getExtentsFromBitmap(glyph gID, xPpem, yPpem uint16) (GlyphExtents, bool) {
