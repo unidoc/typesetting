@@ -1,6 +1,8 @@
 package fontscan
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"log"
@@ -9,8 +11,48 @@ import (
 	"testing"
 	"time"
 
+	ot "github.com/unidoc/typesetting/font/opentype"
+	"github.com/unidoc/typesetting/font/opentype/tables"
+	"github.com/unidoc/typesetting/language"
 	tu "github.com/unidoc/typesetting/testutils"
 )
+
+func TestFontPageFromOs2(t *testing.T) {
+	// minimal OS/2 table, version 0, with the simplified Arabic font page in fsSelection
+	raw := make([]byte, 78)
+	binary.BigEndian.PutUint16(raw[62:], uint16(tables.FPSimpArabic))
+	tu.Assert(t, fontPageFromOs2(raw) == tables.FPSimpArabic)
+	tu.Assert(t, fontPageFromOs2(nil) == tables.FPNone)
+}
+
+func TestLegacyArabicFootprintIncludesUnicodeCoverage(t *testing.T) {
+	for _, page := range []tables.FontPage{tables.FPSimpArabic, tables.FPTradArabic} {
+		t.Run(fmt.Sprintf("%x", page), func(t *testing.T) {
+			os2 := make([]byte, 78)
+			binary.BigEndian.PutUint16(os2[62:], uint16(page))
+			// Microsoft symbol cmap, format 6, covering the legacy Arabic PUA glyphs.
+			var cmap bytes.Buffer
+			tu.AssertNoErr(t, binary.Write(&cmap, binary.BigEndian, []uint16{
+				0, 1, 3, 0, 0, 12, // cmap header and encoding record
+				6, 10 + 2*0x300, 0, 0xF000, 0x300, // subtable header
+			}))
+			for i := 0; i < 0x300; i++ {
+				tu.AssertNoErr(t, binary.Write(&cmap, binary.BigEndian, uint16(i+1)))
+			}
+			data := ot.WriteOpentype([]ot.Table{
+				{Tag: ot.MustNewTag("OS/2"), Content: os2},
+				{Tag: ot.MustNewTag("cmap"), Content: cmap.Bytes()},
+			}, ot.TrueType)
+			ld, err := ot.NewLoader(bytes.NewReader(data))
+			tu.AssertNoErr(t, err)
+			fp, _, err := newFootprintFromLoader(ld, false, scanBuffer{})
+			tu.AssertNoErr(t, err)
+			tu.Assert(t, fp.Runes.Contains(0x0627))
+			tu.Assert(t, fp.Runes.Contains(0xF000))
+			tu.Assert(t, fp.Scripts.contains(language.Arabic))
+		})
+	}
+}
 
 func TestDefaultDirs(t *testing.T) {
 	logger := log.New(io.Discard, "", 0)
@@ -149,4 +191,51 @@ func TestScanIncrementalUpdate(t *testing.T) {
 	if len(fontset4) != 1 {
 		t.Fatalf("unexpected font set: %v", fontset)
 	}
+}
+
+func TestRefreshFontsIndexKeepsUpToDateCache(t *testing.T) {
+	dir := t.TempDir()
+	font := filepath.Join(dir, "font1.ttf")
+	copyFile(t, filepath.Join("..", "font", "testdata", "Amiri-Regular.ttf"), font)
+	cachePath := filepath.Join(t.TempDir(), "index.cache")
+	logger := log.New(io.Discard, "", 0)
+
+	index, err := refreshFontsIndex(logger, cachePath, []string{dir})
+	tu.AssertNoErr(t, err)
+	tu.Assert(t, len(index) == 1 && len(index[0].footprints) == 1)
+
+	// mark the cache to detect a rewrite
+	old := time.Now().Add(-time.Hour).Truncate(time.Second)
+	tu.AssertNoErr(t, os.Chtimes(cachePath, old, old))
+
+	index, err = refreshFontsIndex(logger, cachePath, []string{dir})
+	tu.AssertNoErr(t, err)
+	tu.Assert(t, len(index) == 1 && len(index[0].footprints) == 1)
+	info, err := os.Stat(cachePath)
+	tu.AssertNoErr(t, err)
+	tu.Assert(t, info.ModTime().Equal(old))
+
+	// a modified font file updates the cache
+	tu.AssertNoErr(t, os.Chtimes(font, time.Now(), time.Now().Add(time.Minute)))
+	_, err = refreshFontsIndex(logger, cachePath, []string{dir})
+	tu.AssertNoErr(t, err)
+	info, err = os.Stat(cachePath)
+	tu.AssertNoErr(t, err)
+	tu.Assert(t, !info.ModTime().Equal(old))
+
+	// so does a removed one
+	tu.AssertNoErr(t, os.Chtimes(cachePath, old, old))
+	tu.AssertNoErr(t, os.Remove(font))
+	_, err = refreshFontsIndex(logger, cachePath, []string{dir})
+	tu.Assert(t, err != nil) // no valid font left
+}
+
+func TestRefreshFontsIndexRequiresAValidFont(t *testing.T) {
+	logger := log.New(io.Discard, "", 0)
+	cachePath := filepath.Join(t.TempDir(), "index.cache")
+	_, err := refreshFontsIndex(logger, cachePath, []string{t.TempDir()})
+	tu.Assert(t, err != nil)
+	// an empty cache does not make the check pass
+	_, err = refreshFontsIndex(logger, cachePath, []string{t.TempDir()})
+	tu.Assert(t, err != nil)
 }

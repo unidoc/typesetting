@@ -35,5 +35,5 @@ If in doubt please seek approval of two maintainers - and feel free to ask quest
 #go-text channel of gophers Slack server.
 
 ### Credits
-This is a forked library based on the original [go-text/typesetting](github.com/go-text/typesetting) project.
+This is a forked library based on the original [go-text/typesetting](https://github.com/go-text/typesetting) project.
 We thank the original authors and contributors for their work on this project.

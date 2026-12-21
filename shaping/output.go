@@ -3,6 +3,9 @@
 package shaping
 
 import (
+	"unicode"
+
+	"github.com/unidoc/typesetting/bidi"
 	"github.com/unidoc/typesetting/di"
 	"github.com/unidoc/typesetting/font"
 	"golang.org/x/image/math/fixed"
@@ -145,6 +148,7 @@ func (b Bounds) LineThickness() fixed.Int26_6 {
 
 // Output describes the dimensions and content of shaped text.
 type Output struct {
+	noExtents bool // the caller did not request glyph dimensions from the shaper
 	// Advance is the distance the Dot has advanced.
 	// It is typically positive for horizontal text, negative for vertical.
 	Advance fixed.Int26_6
@@ -178,6 +182,10 @@ type Output struct {
 	// 0 indicates the leftmost run and increasing values move to the right. This is
 	// useful for sorting the runs for drawing purposes.
 	VisualIndex int32
+
+	// Level is the BIDI embedding level, used to properly compute [VisualIndex].
+	// It is generally copied from [Input.Level]
+	Level bidi.Level
 }
 
 // ToFontUnit converts a metrics (typically found in [Glyph] fields)
@@ -204,15 +212,18 @@ func (o *Output) RecomputeAdvance() {
 
 // advanceSpaceAware adjust the value in [Advance]
 // if a white space character ends the run.
-// Any end letter spacing (on the last glyph) is also removed
-// The paragraphDir is the text direction of the overall paragraph containing o.
-// If the paragraphDir is different then o's Direction, this method has no effect
-// because the trailing space in this run will always be internal to the paragraph.
+// Any end letter spacing (on the last glyph) is also removed.
+// endDir is the direction determining the visual end of the line containing o.
+// It is normally the paragraph direction, but for a line whose runs all share
+// one direction it is that direction instead. If endDir differs from o's
+// Direction, this method removes only the resolved
+// bidi whitespace that UAX #9 L1 moves to the line end.
 //
 // TODO: should we take into account multiple spaces ?
-func (o *Output) advanceSpaceAware(paragraphDir di.Direction) fixed.Int26_6 {
+func (o *Output) advanceSpaceAware(endDir di.Direction, text []rune) fixed.Int26_6 {
 	L := len(o.Glyphs)
-	if L == 0 || paragraphDir != o.Direction {
+	sameProgression := endDir.Progression() == o.Direction.Progression()
+	if L == 0 || endDir.Axis() != o.Direction.Axis() || (!sameProgression && o.Level == 0) {
 		return o.Advance
 	}
 
@@ -223,16 +234,45 @@ func (o *Output) advanceSpaceAware(paragraphDir di.Direction) fixed.Int26_6 {
 	} else {
 		lastG = o.Glyphs[0]
 	}
-	if o.Direction.IsVertical() {
-		if lastG.Height == 0 {
-			return o.Advance - lastG.Advance
+	if o.isWhitespace(lastG, text) {
+		if !sameProgression {
+			// L1 cannot split a cluster or reset non-L1 spaces such as NBSP.
+			start := lastG.TextIndex()
+			for _, r := range text[start : start+lastG.RunesCount()] {
+				if !isBidiWhitespace(r) {
+					return o.Advance
+				}
+			}
 		}
-	} else { // horizontal
-		if lastG.Width == 0 {
-			return o.Advance - lastG.Advance
-		}
+		return o.Advance - lastG.Advance
+	}
+	if !sameProgression {
+		return o.Advance
 	}
 	return o.Advance - lastG.endLetterSpacing
+}
+
+// isWhitespace reports whether g is a space. With extents, a non zero width or
+// height rules a glyph out. Without them, the source text decides, so a glyph
+// with omitted extents is not mistaken for a space.
+func (o *Output) isWhitespace(g Glyph, text []rune) bool {
+	if !o.noExtents && ((!o.Direction.IsVertical() && g.Width != 0) || (o.Direction.IsVertical() && g.Height != 0)) {
+		return false
+	}
+	// A missing glyph renders .notdef, not an empty space.
+	if o.noExtents && g.GlyphID == 0 {
+		return false
+	}
+	start, count := g.TextIndex(), g.RunesCount()
+	if start < 0 || count <= 0 || start > len(text)-count {
+		return false
+	}
+	for _, r := range text[start : start+count] {
+		if !unicode.IsSpace(r) || r == '\u1680' { // Ogham space mark is visible
+			return false
+		}
+	}
+	return true
 }
 
 // RecalculateAll updates the all other fields of the Output
@@ -324,6 +364,7 @@ func (out *Output) moveCrossAxis(d fixed.Int26_6) {
 }
 
 // AdjustBaselines aligns runs with different baselines.
+// The adjustment is non-idempotent, so call it only once per line.
 //
 // For vertical text, it centralizes 'sideways' runs, so
 // that text with mixed 'upright' and
@@ -344,13 +385,10 @@ func (l Line) AdjustBaselines() {
 		return
 	}
 
-	// Centralize sideways runs, to better align
-	// with upright ones, which are usually visually centered.
-	// We want to shift all the runs by the same amount, to
-	// avoid breaking alignment of similar runs (consider "A あ is a pretty char.")
+	// Without font metrics, retain the common ink center for hand-built runs.
 	var sidewaysBounds Bounds
 	for _, run := range l {
-		if !run.Direction.IsSideways() {
+		if !run.Direction.IsSideways() || run.Face != nil {
 			continue
 		}
 		if a := run.GlyphBounds.Ascent; a > sidewaysBounds.Ascent {
@@ -360,12 +398,19 @@ func (l Line) AdjustBaselines() {
 			sidewaysBounds.Descent = d
 		}
 	}
-	// Place the middle of sideways run at the baseline (the zero)
 	middle := sidewaysBounds.Descent + sidewaysBounds.LineThickness()/2
 	for i := range l {
-		if !l[i].Direction.IsSideways() {
+		run := &l[i]
+		if !run.Direction.IsSideways() {
 			continue
 		}
-		l[i].moveCrossAxis(-middle)
+		if run.Face == nil {
+			run.moveCrossAxis(-middle)
+			continue
+		}
+		// Center the font, so that the alphabetic baseline is the same for
+		// words with ascenders, descenders, or neither on successive lines.
+		shift := -run.FromFontUnit(run.Face.LineMetric(font.HorizontalTypographicCenter))
+		run.moveCrossAxis(shift)
 	}
 }

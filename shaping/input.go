@@ -3,6 +3,7 @@
 package shaping
 
 import (
+	"github.com/unidoc/typesetting/bidi"
 	"github.com/unidoc/typesetting/di"
 	"github.com/unidoc/typesetting/font"
 	ot "github.com/unidoc/typesetting/font/opentype"
@@ -10,7 +11,6 @@ import (
 	ucd "github.com/unidoc/typesetting/internal/unicodedata"
 	"github.com/unidoc/typesetting/language"
 	"golang.org/x/image/math/fixed"
-	"golang.org/x/text/unicode/bidi"
 )
 
 type Input struct {
@@ -41,6 +41,9 @@ type Input struct {
 
 	// Language is an identifier for the language of the text.
 	Language language.Language
+
+	// Level is BIDI embedding level of this run.
+	Level bidi.Level
 }
 
 // FontFeature sets one font feature.
@@ -155,6 +158,7 @@ type delimEntry struct {
 //   - Script
 //   - Language
 //   - Face
+//   - Level
 //
 // [text.Direction] is used during bidi ordering, and should refer to the general
 // context [text] is used in (typically the user system preference for GUI apps.)
@@ -171,7 +175,8 @@ func (seg *Segmenter) Split(text Input, faces Fontmap) []Input {
 	seg.reset()
 	seg.splitByBidi(text) // fills output
 
-	seg.input, seg.output = seg.output, seg.input // output is empty
+	seg.input, seg.output = seg.output, seg.input
+	seg.output = seg.output[:0] // reset but keep underlyng storage
 	seg.splitByScript()
 
 	seg.enforceLanguages()
@@ -179,7 +184,7 @@ func (seg *Segmenter) Split(text Input, faces Fontmap) []Input {
 	// if needed, resolve text orientation for vertical text
 	if text.Direction.IsVertical() && !text.Direction.HasVerticalOrientation() {
 		seg.input, seg.output = seg.output, seg.input
-		seg.output = seg.output[:0]
+		seg.output = seg.output[:0] // reset but keep underlyng storage
 		seg.splitByVertOrientation()
 	}
 
@@ -203,46 +208,67 @@ func (seg *Segmenter) reset() {
 	seg.input = seg.input[:0]
 	seg.output = seg.output[:0]
 
-	// bidiParagraph is reset when using SetString
-
 	seg.delimStack = seg.delimStack[:0]
 }
 
+// we split vertical text like horizontal one
 func (seg *Segmenter) splitByBidi(text Input) {
-	// split vertical text like horizontal one
+	// do nothing for empty runs
 	if text.RunStart >= text.RunEnd {
 		seg.output = append(seg.output, text)
 		return
 	}
+
 	def := bidi.LeftToRight
 	if text.Direction.Progression() == di.TowardTopLeft {
 		def = bidi.RightToLeft
 	}
-	seg.bidiParagraph.SetString(string(text.Text[text.RunStart:text.RunEnd]), bidi.DefaultDirection(def))
-	out, err := seg.bidiParagraph.Order()
-	if err != nil || out.NumRuns() == 0 {
-		seg.output = append(seg.output, text)
-		return
+
+	// our BIDI implementation does not handle multiple paragraphs
+	currentStart := text.RunStart
+	for i := text.RunStart; i < text.RunEnd; i++ {
+		if ucd.IsBidiB(text.Text[i]) {
+			// we have a break : keep the separator on this
+			// paragraph and create a new run
+			newRun := text
+			newRun.RunStart, newRun.RunEnd = currentStart, i+1
+			currentStart = i + 1
+			seg.input = append(seg.input, newRun)
+		}
+	}
+	// flush the last run, if not empty
+	if currentStart < text.RunEnd {
+		newRun := text
+		newRun.RunStart = currentStart
+		seg.input = append(seg.input, newRun)
 	}
 
-	input := text // start a rune 0 of the run
-	for i := 0; i < out.NumRuns(); i++ {
-		currentInput := input
-		run := out.Run(i)
-		dir := run.Direction()
-		_, endRune := run.Pos()
-		endRune += text.RunStart // shift by the input run position
-		currentInput.RunEnd = endRune + 1
-
-		// override the direction
-		if dir == bidi.RightToLeft {
-			currentInput.Direction.SetProgression(di.TowardTopLeft)
-		} else {
-			currentInput.Direction.SetProgression(di.FromTopLeft)
+	// apply BIDI on each paragraph
+	for _, inputRun := range seg.input {
+		out := seg.bidiParagraph.Segment(inputRun.Text[inputRun.RunStart:inputRun.RunEnd], def)
+		if out.NumRuns() == 0 {
+			seg.output = append(seg.output, inputRun)
+			continue
 		}
 
-		seg.output = append(seg.output, currentInput)
-		input.RunStart = currentInput.RunEnd
+		input := inputRun // start at rune 0 of the run
+		for i := 0; i < out.NumRuns(); i++ {
+			currentInput := input
+			innerRun := out.Run(i)
+
+			currentInput.RunEnd = innerRun.End + inputRun.RunStart // shift by the input run position
+			currentInput.Level = innerRun.Level
+
+			// override the direction
+			if innerRun.IsLeftToRight() {
+				currentInput.Direction.SetProgression(di.FromTopLeft)
+			} else {
+				currentInput.Direction.SetProgression(di.TowardTopLeft)
+			}
+
+			seg.output = append(seg.output, currentInput)
+			input.RunStart = currentInput.RunEnd
+		}
 	}
 }
 
@@ -422,6 +448,16 @@ func (seg *Segmenter) splitByFace(faces Fontmap) {
 }
 
 func splitByFace(input Input, availableFaces Fontmap, buffer []Input, isLast bool) []Input {
+	// An empty run has no rune to resolve a face from: keep the caller's face,
+	// so that an empty Input with a Face set can still be shaped.
+	if input.RunStart >= input.RunEnd {
+		return append(buffer, input)
+	}
+	// The loop below treats a non-nil Face as already resolved. A face left over
+	// from the caller (e.g. a reused Input) would otherwise be kept for leading
+	// whitespace, or for the whole run when the text is only whitespace,
+	// without consulting availableFaces.
+	input.Face = nil
 	currentInput := input
 	for i := input.RunStart; i < input.RunEnd; i++ {
 		r := input.Text[i]
