@@ -448,6 +448,11 @@ func (seg *Segmenter) splitByFace(faces Fontmap) {
 }
 
 func splitByFace(input Input, availableFaces Fontmap, buffer []Input, isLast bool) []Input {
+	// An empty run has no rune to resolve a face from: keep the caller's face,
+	// so that an empty Input with a Face set can still be shaped.
+	if input.RunStart >= input.RunEnd {
+		return append(buffer, input)
+	}
 	// The loop below treats a non-nil Face as already resolved. A face left over
 	// from the caller (e.g. a reused Input) would otherwise be kept for leading
 	// whitespace, or for the whole run when the text is only whitespace,

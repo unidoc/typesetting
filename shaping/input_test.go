@@ -10,6 +10,7 @@ import (
 	"github.com/unidoc/typesetting/font"
 	"github.com/unidoc/typesetting/language"
 	tu "github.com/unidoc/typesetting/testutils"
+	"golang.org/x/image/math/fixed"
 )
 
 func Test_ignoreFaceChange(t *testing.T) {
@@ -804,5 +805,19 @@ func TestSplitByFaceIgnoresInputFace(t *testing.T) {
 		if len(runs) != 1 || runs[0].Face != selected {
 			t.Fatalf("%q: inherited face was not ignored", text)
 		}
+	}
+}
+
+// An empty Input keeps the Face set by the caller, so that it can be shaped.
+func TestSplitEmptyInputKeepsFace(t *testing.T) {
+	face := loadOpentypeFont(t, "../font/testdata/Roboto-Regular.ttf")
+	input := Input{Face: face, Size: fixed.I(12), Direction: di.DirectionLTR}
+	for _, runs := range [][]Input{
+		SplitByFace(input, fixedFontmap{face}),
+		(&Segmenter{}).Split(input, fixedFontmap{face}),
+	} {
+		tu.Assert(t, len(runs) == 1 && runs[0].Face == face)
+		out := (&HarfbuzzShaper{}).Shape(runs[0])
+		tu.Assert(t, len(out.Glyphs) == 0)
 	}
 }
